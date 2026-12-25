@@ -8,13 +8,17 @@ and parsing the raw JSON response into a clean, strictly typed structure.
 import re
 import requests
 import logging
+import math
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from typing import Dict, List, Optional, Any, Tuple
 
 from app.config import config
+from app.exceptions import UpstreamServiceError
 from app.services.station_service import StationService
 from app.services.availability_service import AvailabilityService
 from app.services.search_consistency import recover_missing_classes
+from app.models.response_models import Train, TravelClass
+from pydantic import ValidationError
 
 logger = logging.getLogger(__name__)
 
@@ -125,8 +129,8 @@ class TrainService:
         params = self._build_params(source_station["station_code"], dest_station["station_code"], date_str)
         raw_data = self._call_ixigo(params)
 
-        payload = raw_data.get("data", {})
-        trains_data = payload.get("trainList", [])
+        payload = raw_data.get("data") or {}
+        trains_data = payload.get("trainList") or []
         result_type = "direct"
 
         if not trains_data:
@@ -137,19 +141,28 @@ class TrainService:
             # A successful but empty upstream response can be transient. One
             # bounded retry avoids reporting a false "no trains" result.
             retry_data = self._call_ixigo(params)
-            payload = retry_data.get("data", {})
-            trains_data = payload.get("trainList", [])
+            payload = retry_data.get("data") or {}
+            trains_data = payload.get("trainList") or []
             result_type = "direct"
             if not trains_data:
-                trains_data = payload.get("nearbyTrains", [])
+                trains_data = payload.get("nearbyTrains") or []
                 result_type = "nearby"
 
         # ── Step 1: Parse all trains ───────────────────────────────────────────
         parsed_trains = []
         for train in trains_data:
-            parsed_trains.append(self._parse_train(train, source_station, dest_station))
+            try:
+                parsed = self._parse_train(train, source_station, dest_station)
+                Train.model_validate(parsed)
+                parsed_trains.append(parsed)
+            except (TypeError, ValueError, AttributeError, KeyError, ValidationError) as exc:
+                train_no = train.get("trainNumber") if isinstance(train, dict) else None
+                logger.warning("Skipping malformed train %s: %s", train_no, type(exc).__name__)
 
         # ── Step 2: Enrich missing availability (concurrent, before filtering) ─
+        if trains_data and not parsed_trains:
+            raise UpstreamServiceError("No usable train records in provider search response")
+
         target_class = travel_class.upper() if travel_class else None
         self._enrich_availability(parsed_trains, date_str, quota, target_class)
         recover_missing_classes(
@@ -169,13 +182,17 @@ class TrainService:
 
             if max_fare is not None and parsed_train["lowest_fare"] > max_fare:
                 continue
-            if min_rating is not None and parsed_train["rating"] < min_rating:
+            if min_rating is not None and (parsed_train["rating"] is None or parsed_train["rating"] < min_rating):
                 continue
             if pantry is not None and parsed_train["has_pantry"] != pantry:
                 continue
 
             if parsed_train["classes"]:
-                result_trains.append(parsed_train)
+                try:
+                    Train.model_validate(parsed_train)
+                    result_trains.append(parsed_train)
+                except ValidationError as exc:
+                    logger.warning("Skipping malformed train %s after enrichment: %s", parsed_train.get("train_number"), type(exc).__name__)
 
         result_trains = self._sort_trains(result_trains, sort_by)
 
@@ -236,45 +253,78 @@ class TrainService:
         to_name = dest_station["station_name"] if to_code == dest_station["station_code"] else train.get("toStnName", to_code)
         
         duration_mins = train.get("duration", 0)
+        rating = train.get("trainRating")
+        try:
+            rating = float(rating) if rating is not None else None
+            if rating is not None and not math.isfinite(rating):
+                rating = None
+        except (TypeError, ValueError):
+            rating = None
+        train_type = train.get("trainType")
+        if not isinstance(train_type, str):
+            train_type = None
+        pantry = train.get("hasPantry")
+        if isinstance(pantry, str):
+            pantry = pantry.strip().lower() == "true"
+        else:
+            pantry = pantry is True
+        distance = train.get("distance")
+        try:
+            distance = int(distance) if distance is not None else None
+        except (TypeError, ValueError):
+            distance = None
 
         return {
             "train_number": train.get("trainNumber", ""),
             "train_name": train.get("trainName", ""),
-            "train_type": train.get("trainType", ""),
+            "train_type": train_type,
             "from": {
                 "code": from_code,
-                "name": from_name
+                "name": from_name or from_code
             },
             "to": {
                 "code": to_code,
-                "name": to_name
+                "name": to_name or to_code
             },
             "departure_time": train.get("departureTime", ""),
             "arrival_time": train.get("arrivalTime", ""),
             "duration_minutes": duration_mins,
             "duration": self._minutes_to_duration(duration_mins),
-            "distance": train.get("distance", 0),
+            "distance": distance,
             "running_days": self._parse_running_days(train.get("runningDays", "")),
-            "rating": train.get("trainRating", 0),
-            "has_pantry": bool(train.get("hasPantry")),
+            "rating": rating,
+            "has_pantry": pantry,
             "lowest_fare": self._calculate_lowest_fare(classes),
-            "recommended_class": self._recommend_class(classes) or {},
+            "recommended_class": self._recommend_class(classes),
             "classes": classes
         }
 
     def _parse_classes(self, train: Dict[str, Any]) -> List[Dict[str, Any]]:
         """Parses the availabilityCache into a list of standardized class objects."""
-        availability = train.get("availabilityCache", {})
+        availability = train.get("availabilityCache") or {}
+        if not isinstance(availability, dict):
+            return []
         parsed = []
         for class_name, details in availability.items():
-            parsed.append(self._parse_class(class_name, details))
+            try:
+                if not isinstance(details, dict):
+                    raise TypeError("class details are not an object")
+                parsed_class = self._parse_class(class_name, details)
+                TravelClass.model_validate(parsed_class)
+                parsed.append(parsed_class)
+            except (TypeError, ValueError, AttributeError, ValidationError) as exc:
+                logger.warning("Skipping malformed travel class %s: %s", class_name, type(exc).__name__)
         return parsed
 
     def _parse_class(self, class_name: str, details: Dict[str, Any]) -> Dict[str, Any]:
         """Parses an individual class detail object."""
         fare = int(details.get("fare") or 0)
         availability = details.get("availabilityDisplayName") or details.get("availability") or ""
-        prediction = details.get("predictionPercentage") or 0
+        prediction = details.get("predictionPercentage")
+        try:
+            prediction = int(prediction) if prediction is not None else None
+        except (TypeError, ValueError):
+            prediction = None
         
         is_bookable = "REGRET" not in str(availability).upper()
 
@@ -418,7 +468,10 @@ class TrainService:
             return
 
         cls["availability"]        = live_avail
-        cls["prediction"]          = int(data.get("prediction") or 0)
+        try:
+            cls["prediction"] = int(data.get("prediction") or 0)
+        except (TypeError, ValueError):
+            cls["prediction"] = None
         cls["bookable"]            = bool(data.get("booking_enabled", True))
         cls["availability_source"] = "live"
 
@@ -479,7 +532,7 @@ class TrainService:
         if rac_classes:
             return min(rac_classes, key=lambda x: x.get("fare", float('inf')))
             
-        return max(valid_classes, key=lambda x: (x.get("prediction", 0), -x.get("fare", 0)))
+        return max(valid_classes, key=lambda x: (x.get("prediction") or 0, -x.get("fare", 0)))
 
     @staticmethod
     def _filter_classes(classes: List[Dict[str, Any]], travel_class: Optional[str]) -> List[Dict[str, Any]]:
