@@ -14,6 +14,7 @@ from typing import Dict, List, Optional, Any, Tuple
 from app.config import config
 from app.services.station_service import StationService
 from app.services.availability_service import AvailabilityService
+from app.services.search_consistency import recover_missing_classes
 
 logger = logging.getLogger(__name__)
 
@@ -132,6 +133,17 @@ class TrainService:
             trains_data = payload.get("nearbyTrains", [])
             result_type = "nearby"
 
+        if not trains_data:
+            # A successful but empty upstream response can be transient. One
+            # bounded retry avoids reporting a false "no trains" result.
+            retry_data = self._call_ixigo(params)
+            payload = retry_data.get("data", {})
+            trains_data = payload.get("trainList", [])
+            result_type = "direct"
+            if not trains_data:
+                trains_data = payload.get("nearbyTrains", [])
+                result_type = "nearby"
+
         # ── Step 1: Parse all trains ───────────────────────────────────────────
         parsed_trains = []
         for train in trains_data:
@@ -140,6 +152,13 @@ class TrainService:
         # ── Step 2: Enrich missing availability (concurrent, before filtering) ─
         target_class = travel_class.upper() if travel_class else None
         self._enrich_availability(parsed_trains, date_str, quota, target_class)
+        recover_missing_classes(
+            parsed_trains,
+            date=date_str,
+            quota=quota,
+            requested_class=target_class,
+            lookup=_availability_service.fetch_availability,
+        )
 
         # ── Step 3: Filter, recommend, sort ───────────────────────────────────
         result_trains = []
