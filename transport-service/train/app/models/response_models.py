@@ -29,23 +29,23 @@ class TravelClass(BaseModel):
     travel_class: str
     fare: int
     availability: str
-    prediction: int
+    prediction: Optional[int] = None
     bookable: bool
     availability_source: str = "cached"  # "cached" | "live" | "unavailable"
 
 class Train(BaseModel):
     train_number: str
     train_name: str
-    train_type: str
+    train_type: Optional[str] = None
     from_: StationSimple = Field(alias="from")
     to: StationSimple
     departure_time: str
     arrival_time: str
     duration_minutes: int
     duration: str
-    distance: int
+    distance: Optional[int] = None
     running_days: List[str]
-    rating: float
+    rating: Optional[float] = None
     has_pantry: bool
     lowest_fare: int
     recommended_class: Optional[TravelClass] = None
